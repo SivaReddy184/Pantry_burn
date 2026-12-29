@@ -4,10 +4,10 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.coroutines.withContext
 import java.util.Calendar
 
 class GroceryViewModel(application: Application) : AndroidViewModel(application) {
@@ -16,6 +16,32 @@ class GroceryViewModel(application: Application) : AndroidViewModel(application)
 
     private val _isGlobalAutoPaused = MutableStateFlow(prefs.getBoolean("global_auto_paused", false))
     val isGlobalAutoPaused: StateFlow<Boolean> = _isGlobalAutoPaused.asStateFlow()
+
+    private val _userProfile = MutableStateFlow(
+        UserProfile(
+            name = prefs.getString("profile_name", "") ?: "",
+            dobMillis = if (prefs.contains("profile_dob_millis")) {
+                prefs.getLong("profile_dob_millis", 0L).takeIf { it > 0L }
+            } else {
+                null
+            }
+        )
+    )
+    val userProfile: StateFlow<UserProfile> = _userProfile.asStateFlow()
+
+    fun updateUserProfile(name: String, dobMillis: Long?) {
+        val cleanName = name.trim()
+        prefs.edit().apply {
+            putString("profile_name", cleanName)
+            if (dobMillis != null && dobMillis > 0L) {
+                putLong("profile_dob_millis", dobMillis)
+            } else {
+                remove("profile_dob_millis")
+            }
+            apply()
+        }
+        _userProfile.value = UserProfile(name = cleanName, dobMillis = dobMillis?.takeIf { it > 0L })
+    }
 
     fun setGlobalAutoPaused(paused: Boolean) {
         prefs.edit().putBoolean("global_auto_paused", paused).apply()
@@ -550,129 +576,69 @@ class GroceryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    suspend fun exportBackupJson(): String {
+    suspend fun exportBackupJson(prettyPrint: Boolean = false): String = withContext(Dispatchers.IO) {
         val items = repository.allItems.first()
         val purchases = repository.allPurchases.first()
         val logs = repository.allConsumptionLogsWithItem.first().map { it.log }
-
-        val root = JSONObject()
-        root.put("version", 1)
-        root.put("exportTimestamp", System.currentTimeMillis())
-
-        val itemsArr = JSONArray()
-        items.forEach { item ->
-            val obj = JSONObject()
-            obj.put("id", item.id)
-            obj.put("name", item.name)
-            obj.put("category", item.category)
-            obj.put("unit", item.unit)
-            obj.put("currentStock", item.currentStock)
-            obj.put("dailyConsumptionRate", item.dailyConsumptionRate)
-            obj.put("barcode", item.barcode ?: JSONObject.NULL)
-            obj.put("lastPurchaseDate", item.lastPurchaseDate ?: JSONObject.NULL)
-            obj.put("lastPurchaseQty", item.lastPurchaseQty ?: JSONObject.NULL)
-            obj.put("preferredVendor", item.preferredVendor ?: JSONObject.NULL)
-            obj.put("lastAutomatedDeductionDate", item.lastAutomatedDeductionDate ?: JSONObject.NULL)
-            obj.put("trackingMode", item.trackingMode)
-            obj.put("isPaused", item.isPaused)
-            itemsArr.put(obj)
-        }
-        root.put("items", itemsArr)
-
-        val purchasesArr = JSONArray()
-        purchases.forEach { p ->
-            val obj = JSONObject()
-            obj.put("purchaseId", p.purchaseId)
-            obj.put("itemId", p.itemId)
-            obj.put("date", p.date)
-            obj.put("quantityBought", p.quantityBought)
-            obj.put("totalPrice", p.totalPrice)
-            obj.put("vendor", p.vendor)
-            purchasesArr.put(obj)
-        }
-        root.put("purchases", purchasesArr)
-
-        val logsArr = JSONArray()
-        logs.forEach { l ->
-            val obj = JSONObject()
-            obj.put("id", l.id)
-            obj.put("itemId", l.itemId)
-            obj.put("date", l.date)
-            obj.put("quantityConsumed", l.quantityConsumed)
-            obj.put("unit", l.unit)
-            obj.put("isAutomated", l.isAutomated)
-            logsArr.put(obj)
-        }
-        root.put("logs", logsArr)
-
-        return root.toString(2)
+        BackupJsonCodec.encodeBackup(
+            items = items,
+            purchases = purchases,
+            logs = logs,
+            profile = _userProfile.value,
+            prettyPrint = prettyPrint
+        )
     }
 
-    suspend fun importBackupJson(jsonString: String): Boolean {
-        return try {
-            val root = JSONObject(jsonString)
-            val itemsArr = root.optJSONArray("items") ?: JSONArray()
-            val purchasesArr = root.optJSONArray("purchases") ?: JSONArray()
-            val logsArr = root.optJSONArray("logs") ?: JSONArray()
+    suspend fun importBackupJson(
+        jsonString: String,
+        replaceExisting: Boolean = true
+    ): BackupRestoreResult = withContext(Dispatchers.IO) {
+        val decoded = BackupJsonCodec.decodeBackup(jsonString)
+            .getOrElse { error ->
+                return@withContext BackupRestoreResult.Error(
+                    error.message ?: "Invalid JSON backup format."
+                )
+            }
+
+        try {
+            if (replaceExisting) {
+                repository.clearAllData()
+            }
 
             val idMap = mutableMapOf<Int, Int>()
-
-            for (i in 0 until itemsArr.length()) {
-                val obj = itemsArr.getJSONObject(i)
-                val oldId = obj.optInt("id", -1)
-                val item = GroceryItem(
-                    name = obj.getString("name"),
-                    category = obj.getString("category"),
-                    unit = obj.getString("unit"),
-                    currentStock = obj.getDouble("currentStock"),
-                    dailyConsumptionRate = obj.getDouble("dailyConsumptionRate"),
-                    barcode = if (obj.isNull("barcode")) null else obj.optString("barcode"),
-                    lastPurchaseDate = if (obj.isNull("lastPurchaseDate")) null else obj.optLong("lastPurchaseDate"),
-                    lastPurchaseQty = if (obj.isNull("lastPurchaseQty")) null else obj.optDouble("lastPurchaseQty"),
-                    preferredVendor = if (obj.isNull("preferredVendor")) null else obj.optString("preferredVendor"),
-                    lastAutomatedDeductionDate = if (obj.isNull("lastAutomatedDeductionDate")) null else obj.optLong("lastAutomatedDeductionDate"),
-                    trackingMode = obj.optString("trackingMode", "AUTOMATIC"),
-                    isPaused = obj.optBoolean("isPaused", false)
-                )
+            decoded.items.forEach { (oldId, item) ->
                 val newId = repository.insertItem(item).toInt()
                 if (oldId != -1) {
                     idMap[oldId] = newId
                 }
             }
 
-            for (i in 0 until purchasesArr.length()) {
-                val obj = purchasesArr.getJSONObject(i)
-                val oldItemId = obj.getInt("itemId")
-                val newItemId = idMap[oldItemId] ?: oldItemId
-                val purchase = Purchase(
-                    itemId = newItemId,
-                    date = obj.getLong("date"),
-                    quantityBought = obj.getDouble("quantityBought"),
-                    totalPrice = obj.getDouble("totalPrice"),
-                    vendor = obj.getString("vendor")
-                )
-                repository.insertPurchase(purchase)
+            decoded.purchases.forEach { purchase ->
+                val newItemId = idMap[purchase.itemId] ?: purchase.itemId
+                repository.insertPurchase(purchase.copy(itemId = newItemId))
             }
 
-            for (i in 0 until logsArr.length()) {
-                val obj = logsArr.getJSONObject(i)
-                val oldItemId = obj.getInt("itemId")
-                val newItemId = idMap[oldItemId] ?: oldItemId
-                val log = ConsumptionLog(
-                    itemId = newItemId,
-                    date = obj.getLong("date"),
-                    quantityConsumed = obj.getDouble("quantityConsumed"),
-                    unit = obj.getString("unit"),
-                    isAutomated = obj.optBoolean("isAutomated", false)
-                )
-                repository.insertConsumptionLog(log)
+            decoded.logs.forEach { log ->
+                val newItemId = idMap[log.itemId] ?: log.itemId
+                repository.insertConsumptionLog(log.copy(itemId = newItemId))
+            }
+
+            var profileRestored = false
+            decoded.profile?.let { profile ->
+                updateUserProfile(profile.name, profile.dobMillis)
+                profileRestored = true
             }
 
             prefs.edit().putBoolean("has_seeded_demo_data_v1", true).apply()
-            true
+            BackupRestoreResult.Success(
+                itemsCount = decoded.items.size,
+                purchasesCount = decoded.purchases.size,
+                logsCount = decoded.logs.size,
+                profileRestored = profileRestored
+            )
         } catch (e: Exception) {
             e.printStackTrace()
-            false
+            BackupRestoreResult.Error("Restore failed while saving data: ${e.message ?: "unknown error"}.")
         }
     }
 }

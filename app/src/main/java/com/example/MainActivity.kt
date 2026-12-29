@@ -48,6 +48,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.launch
 import com.example.data.*
+import com.example.ui.AnalyticsLoggingCalendarCard
+import com.example.ui.ProfileMenuSheet
+import com.example.ui.ProfileMenuTrigger
 import com.example.ui.theme.*
 import com.example.viewmodel.GroceryViewModel
 import com.example.viewmodel.SpendingMetrics
@@ -309,6 +312,7 @@ fun MainAppScreen(viewModel: GroceryViewModel, modifier: Modifier = Modifier) {
     val spendingMetrics by viewModel.spendingMetrics.collectAsStateWithLifecycle()
     val consumptionLogs by viewModel.allConsumptionLogsWithItem.collectAsStateWithLifecycle()
     val isGlobalAutoPaused by viewModel.isGlobalAutoPaused.collectAsStateWithLifecycle()
+    val userProfile by viewModel.userProfile.collectAsStateWithLifecycle()
 
     var showAddItemDialog by remember { mutableStateOf(false) }
     var showRecordPurchaseDialogForItemId by remember { mutableStateOf<Int?>(null) }
@@ -316,7 +320,7 @@ fun MainAppScreen(viewModel: GroceryViewModel, modifier: Modifier = Modifier) {
     var historyDialogInitialTab by remember { mutableStateOf(0) }
     var learningFeedbackMessage by remember { mutableStateOf<String?>(null) }
     var dismissedAlertItemIds by remember { mutableStateOf(setOf<Int>()) }
-    var showDataBackupDialog by remember { mutableStateOf(false) }
+    var showProfileMenu by remember { mutableStateOf(false) }
 
     val lowStockAlerts = remember(items) {
         items.filter { item ->
@@ -423,34 +427,11 @@ fun MainAppScreen(viewModel: GroceryViewModel, modifier: Modifier = Modifier) {
                             }
                         }
                     }
-                    IconButton(
-                        onClick = { showDataBackupDialog = true },
-                        modifier = Modifier.size(48.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Backup,
-                            contentDescription = "Data Protection & Backup",
-                            tint = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
                     Spacer(modifier = Modifier.width(2.dp))
-                    // Profile avatar bubble matching StockSense Clean Minimalism theme
-                    Box(
-                        modifier = Modifier
-                            .padding(end = 12.dp)
-                            .size(38.dp)
-                            .clip(RoundedCornerShape(19.dp))
-                            .background(MaterialTheme.colorScheme.primaryContainer)
-                            .clickable { showDataBackupDialog = true },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Person,
-                            contentDescription = "Profile & Backup",
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
+                    ProfileMenuTrigger(
+                        userProfile = userProfile,
+                        onClick = { showProfileMenu = true }
+                    )
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
@@ -615,7 +596,10 @@ fun MainAppScreen(viewModel: GroceryViewModel, modifier: Modifier = Modifier) {
                 2 -> AnalyticsTab(
                     itemsWithPurchases = itemsWithPurchases,
                     spendingMetrics = spendingMetrics,
-                    consumptionLogs = consumptionLogs
+                    consumptionLogs = consumptionLogs,
+                    onRecordConsumptionForDate = { itemId, qty, dateMillis ->
+                        viewModel.recordConsumption(itemId, qty, dateMillis)
+                    }
                 )
                 3 -> PriceTrendsTab(
                     itemsWithPurchases = itemsWithPurchases,
@@ -635,29 +619,19 @@ fun MainAppScreen(viewModel: GroceryViewModel, modifier: Modifier = Modifier) {
         }
     }
 
-    // Dialogs
-    if (showDataBackupDialog) {
-        DataBackupRestoreDialog(
-            onDismiss = { showDataBackupDialog = false },
-            onExportBackup = {
-                scope.launch {
-                    val jsonString = viewModel.exportBackupJson()
-                    val clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    val clip = ClipData.newPlainText("PantryBurn Backup", jsonString)
-                    clipboardManager.setPrimaryClip(clip)
-                    Toast.makeText(context, "Full JSON Backup copied to clipboard!", Toast.LENGTH_LONG).show()
-                }
+    // Dialogs & Sheets
+    if (showProfileMenu) {
+        ProfileMenuSheet(
+            userProfile = userProfile,
+            onDismiss = { showProfileMenu = false },
+            onSaveProfile = { name, dobMillis ->
+                viewModel.updateUserProfile(name, dobMillis)
             },
-            onImportBackup = { jsonString ->
-                scope.launch {
-                    val success = viewModel.importBackupJson(jsonString)
-                    if (success) {
-                        Toast.makeText(context, "Data restored successfully!", Toast.LENGTH_LONG).show()
-                        showDataBackupDialog = false
-                    } else {
-                        Toast.makeText(context, "Error: Invalid JSON backup format.", Toast.LENGTH_LONG).show()
-                    }
-                }
+            onExportBackupJson = { prettyPrint ->
+                viewModel.exportBackupJson(prettyPrint)
+            },
+            onImportBackupJson = { jsonString, replaceExisting ->
+                viewModel.importBackupJson(jsonString, replaceExisting)
             }
         )
     }
@@ -2963,11 +2937,13 @@ fun MonthYearPickerDialog(
 fun AnalyticsTab(
     itemsWithPurchases: List<GroceryItemWithPurchases>,
     spendingMetrics: SpendingMetrics,
-    consumptionLogs: List<ConsumptionLogWithItem> = emptyList()
+    consumptionLogs: List<ConsumptionLogWithItem> = emptyList(),
+    onRecordConsumptionForDate: (itemId: Int, qty: Double, dateMillis: Long) -> Unit = { _, _, _ -> }
 ) {
     var selectedYear by remember { mutableStateOf(Calendar.getInstance().get(Calendar.YEAR)) }
     var selectedMonth by remember { mutableStateOf(Calendar.getInstance().get(Calendar.MONTH)) } // 0-indexed
     var showMonthPicker by remember { mutableStateOf(false) }
+    val contextForAnalytics = LocalContext.current
 
     val nowCal = Calendar.getInstance()
     val isCurrentMonthAndYear = selectedYear == nowCal.get(Calendar.YEAR) && selectedMonth == nowCal.get(Calendar.MONTH)
@@ -3316,6 +3292,29 @@ fun AnalyticsTab(
                 }
             }
         }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Daily Logging Calendar with month navigation & day breakdown
+        val trackedItems = remember(itemsWithPurchases) { itemsWithPurchases.map { it.item } }
+        AnalyticsLoggingCalendarCard(
+            selectedYear = selectedYear,
+            selectedMonth = selectedMonth,
+            items = trackedItems,
+            consumptionLogs = consumptionLogs,
+            onChangeMonth = { year, month ->
+                selectedYear = year
+                selectedMonth = month
+            },
+            onOpenMonthPicker = { showMonthPicker = true },
+            onRecordConsumptionForDate = { itemId, qty, dateMillis ->
+                onRecordConsumptionForDate(itemId, qty, dateMillis)
+                Toast.makeText(contextForAnalytics, "Consumption logged!", Toast.LENGTH_SHORT).show()
+            },
+            modifier = Modifier.padding(vertical = 4.dp)
+        )
+
+        Spacer(modifier = Modifier.height(6.dp))
 
         // Pro-tip Budget Prediction Panel
         Card(
@@ -6113,131 +6112,3 @@ fun LogsTab(
     }
 }
 
-@Composable
-fun DataBackupRestoreDialog(
-    onDismiss: () -> Unit,
-    onExportBackup: () -> Unit,
-    onImportBackup: (String) -> Unit
-) {
-    var isImportMode by remember { mutableStateOf(false) }
-    var importText by remember { mutableStateOf("") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Rounded.Backup,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Data Retention & Backup", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
-                    ),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Text(
-                            text = "🔒 Safe Local Storage Active",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Your custom inventory items, purchases, and consumption logs are preserved locally on your phone. Non-destructive migrations and Android Auto-Backup protect your data across app updates.",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f),
-                            lineHeight = 16.sp
-                        )
-                    }
-                }
-
-                if (!isImportMode) {
-                    Text(
-                        text = "You can also export a full JSON backup to save or transfer your data to another device at any time.",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
-                    )
-
-                    Button(
-                        onClick = onExportBackup,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Copy Full JSON Backup")
-                    }
-
-                    OutlinedButton(
-                        onClick = { isImportMode = true },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Import / Restore Data")
-                    }
-                } else {
-                    Text(
-                        text = "Paste a valid PantryBurn JSON backup below to restore your items, purchase logs, and consumption history:",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
-                    )
-
-                    OutlinedTextField(
-                        value = importText,
-                        onValueChange = { importText = it },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(140.dp),
-                        placeholder = { Text("Paste JSON backup code here...", fontSize = 12.sp) },
-                        shape = RoundedCornerShape(10.dp),
-                        maxLines = 10
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        TextButton(onClick = { isImportMode = false }) {
-                            Text("Cancel")
-                        }
-
-                        Button(
-                            onClick = {
-                                if (importText.isNotBlank()) {
-                                    onImportBackup(importText)
-                                }
-                            },
-                            enabled = importText.isNotBlank(),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Text("Restore Now")
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            if (!isImportMode) {
-                TextButton(onClick = onDismiss) {
-                    Text("Close")
-                }
-            }
-        }
-    )
-}

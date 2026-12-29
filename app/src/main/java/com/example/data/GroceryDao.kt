@@ -70,6 +70,22 @@ interface GroceryDao {
 
     @Query("SELECT * FROM consumption_logs WHERE id = :id")
     suspend fun getConsumptionLogById(id: Int): ConsumptionLog?
+
+    @Query("DELETE FROM grocery_items")
+    suspend fun clearAllItems()
+
+    @Query("DELETE FROM purchases")
+    suspend fun clearAllPurchases()
+
+    @Query("DELETE FROM consumption_logs")
+    suspend fun clearAllConsumptionLogs()
+
+    @Transaction
+    suspend fun clearAllData() {
+        clearAllConsumptionLogs()
+        clearAllPurchases()
+        clearAllItems()
+    }
 }
 
 data class GroceryItemWithPurchases(

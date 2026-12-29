@@ -26,4 +26,6 @@ class GroceryRepository(private val groceryDao: GroceryDao) {
     suspend fun updateConsumptionLog(log: ConsumptionLog) = groceryDao.updateConsumptionLog(log)
     suspend fun deleteConsumptionLog(log: ConsumptionLog) = groceryDao.deleteConsumptionLog(log)
     suspend fun getConsumptionLogById(id: Int): ConsumptionLog? = groceryDao.getConsumptionLogById(id)
+
+    suspend fun clearAllData() = groceryDao.clearAllData()
 }
